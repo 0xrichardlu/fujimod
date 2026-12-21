@@ -2,10 +2,14 @@
 //! filesystem, execution, or signature verification is involved.
 use sha2::{Digest, Sha256};
 
+mod encode;
 mod error;
+mod patch;
 mod recompress;
 mod sums;
+pub use encode::encode;
 pub use error::Error;
+pub use patch::{ByteEdit, PatchError, PatchedStream, UpdatePatch, patch_update};
 pub use recompress::recompress;
 pub use sums::{SumBytes, UpdateSum, reseal_update_sums, update_sums};
 pub type Result<T> = std::result::Result<T, Error>;

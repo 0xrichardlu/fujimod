@@ -16,6 +16,18 @@ The command validates and decompresses the stream before writing output. Errors
 go to stderr with a nonzero exit status; malformed input produces no stdout.
 No Python extension or emulator build is needed.
 
+## Command-line patching
+
+```sh
+cargo run --locked -p fujimod-firmware --bin fujimod-firmware-patch -- \
+  --input IN.DAT --output OUT.DAT --edits EDITS.json \
+  [--replace-stream OFFSET=DECODED.bin] [--load-address OFFSET=ADDRESS]
+```
+
+`EDITS.json` holds `emu_edits` (`address`, `old`, `new`) and `raw_edits`
+(`offset`, `old`, `new`), with hexadecimal byte strings. Offsets are into the
+update file; numbers on the command line are hexadecimal. `--edits` may repeat.
+
 ## Library
 
 - `invert` applies whole-file XOR with `0xff`.
@@ -28,6 +40,16 @@ No Python extension or emulator build is needed.
   boundary: a token that would cross one is replaced by literal runs that fill
   the page exactly. An X-Pro3 flashed with unaligned streams did not cold boot
   (#808).
+- `encode` writes a replacement as a new method-4 stream, choosing every token
+  afresh by an optimal parse of literal runs and back references. As in stock
+  streams, no back reference overlaps the bytes it produces and no token crosses
+  a page. Use it when retaining the original matches no longer fits.
+- `patch_update` applies verified byte edits to an update file: by load address
+  inside streams (from each stream's inner header or a supplied address), by
+  offset between streams, or as whole decoded replacements. It recompresses each
+  changed stream (falling back to `encode` when the result would reach the next
+  stream) and reseals the update sums. Every edit states the old bytes it
+  replaces.
 - `inner_header` reads 32-bit or 64-bit initialized mappings.
 - `scan` finds and validates candidate streams in an encoded update file.
 - `raw` verifies explicit raw extents, hashes, optional inner headers and entry

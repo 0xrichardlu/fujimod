@@ -4,15 +4,15 @@ use crate::{Error, Result, decompress, header_value};
 /// start of the 20-byte header.
 const PAGE: usize = 0x4000;
 /// The longest literal run one token can carry.
-const LONGEST_LITERAL: usize = 127;
+pub(crate) const LONGEST_LITERAL: usize = 127;
 
 /// One token of the output, as the decoded bytes it produces from `start`.
 #[derive(Clone, Copy)]
-struct Piece {
-    start: usize,
-    count: usize,
+pub(crate) struct Piece {
+    pub(crate) start: usize,
+    pub(crate) count: usize,
     /// `None` for a literal run, otherwise the back reference's distance.
-    distance: Option<usize>,
+    pub(crate) distance: Option<usize>,
 }
 
 impl Piece {
@@ -43,6 +43,12 @@ pub fn recompress(source: &[u8], replacement: &[u8]) -> Result<Vec<u8>> {
         original.unpacked_size.into(),
     )?;
     let pieces = retained_pieces(source, original.packed_size as usize, replacement);
+    pack(source, &pieces, replacement)
+}
+
+/// Write `pieces` of `replacement` behind the 20-byte header of `source`, keeping every
+/// token inside its page, and update the header's packed size and page count.
+pub(crate) fn pack(source: &[u8], pieces: &[Piece], replacement: &[u8]) -> Result<Vec<u8>> {
     let mut output = source[..20].to_vec();
     let mut index = 0;
     let mut pending = None;

@@ -446,3 +446,180 @@ fn literal_runs_fill_any_page_remainder_exactly() {
         assert_eq!(runs.iter().map(|count| count + 1).sum::<usize>(), room);
     }
 }
+
+/// Every back reference of a stream as (distance, length).
+fn back_references(stream: &[u8]) -> Vec<(usize, usize)> {
+    let packed = u32::from_le_bytes(stream[4..8].try_into().unwrap()) as usize;
+    let mut found = Vec::new();
+    let mut cursor = 20;
+    while cursor < packed {
+        let token = stream[cursor];
+        if token < 128 {
+            cursor += 1 + token as usize;
+        } else {
+            let second = stream[cursor + 1];
+            found.push((
+                ((token as usize & 127) << 4) | (second as usize >> 4),
+                (second & 15) as usize,
+            ));
+            cursor += 2;
+        }
+    }
+    found
+}
+
+#[test]
+fn encode_reproduces_the_replacement_in_page_aligned_non_overlapping_tokens() {
+    let (original, decoded) = unaligned_original();
+    let mut replacement = decoded;
+    let mut state = 7u32;
+    for round in 0..16 {
+        for _ in 0..round * 64 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let index = (state >> 8) as usize % replacement.len();
+            replacement[index] ^= (state >> 24) as u8 | 1;
+        }
+        let packed = encode(&original, &replacement).unwrap();
+        assert_eq!(decompress(&packed).unwrap().0, replacement, "round {round}");
+        assert!(page_aligned(&packed), "round {round}");
+        assert!(
+            back_references(&packed)
+                .iter()
+                .all(|&(distance, length)| (1..=2047).contains(&distance)
+                    && (1..=15).contains(&length)
+                    && length <= distance),
+            "round {round}"
+        );
+        // Literal runs alone would take 128 bytes per 127; repeats must be copied instead.
+        assert!(packed.len() < replacement.len(), "round {round}");
+    }
+    assert!(encode(&original, b"short").is_err());
+}
+
+#[test]
+fn encode_handles_tiny_and_incompressible_replacements() {
+    let original = stream(&[1, b'A', 0x80, 0x1f, 0x80, 0x1f], 31);
+    let mut replacement: Vec<u8> = (0..31u8).collect();
+    let packed = encode(&original, &replacement).unwrap();
+    assert_eq!(decompress(&packed).unwrap().0, replacement);
+    replacement.fill(b'A');
+    let packed = encode(&original, &replacement).unwrap();
+    assert_eq!(decompress(&packed).unwrap().0, replacement);
+    assert!(packed.len() < 20 + 31);
+}
+
+/// A type-6 update whose image holds two literal-only streams: 64 bytes at DAT 0x274 and
+/// 32 bytes at DAT 0x374, with zero filler (in decoded bytes) after each. Streams are
+/// named by DAT offset.
+fn patch_fixture() -> Vec<u8> {
+    let mut decoded = vec![0u8; 0x274 + 0x440];
+    let first: Vec<u8> = (0..64u8).collect();
+    let second: Vec<u8> = (100..132u8).collect();
+    let a = stream(&[&[64u8][..], &first].concat(), 64);
+    let b = stream(&[&[32u8][..], &second].concat(), 32);
+    decoded[0x274..0x274 + a.len()].copy_from_slice(&a);
+    decoded[0x374..0x374 + b.len()].copy_from_slice(&b);
+    let mut data = invert(&decoded);
+    data[..0x274].fill(0);
+    put(&mut data, 0, &[6]);
+    put(&mut data, 0x214 + 4 * 3, &[0x420, 0x10]); // trailer
+    put(&mut data, 0x214 + 4 * 13, &[0x400, 0x400, 0x20]); // image end, table start and size
+    put(&mut data, 0x214 + 4 * 18, &[0x430, 0x08]); // segment a
+    put(&mut data, 0x214 + 4 * 21, &[0x438, 0x08]); // segment b
+    reseal_update_sums(&mut data).unwrap();
+    data
+}
+
+fn edit(at: u64, old: &[u8], new: &[u8]) -> ByteEdit {
+    ByteEdit {
+        at,
+        old: old.to_vec(),
+        new: new.to_vec(),
+    }
+}
+
+#[test]
+fn patch_update_edits_streams_by_load_address_and_gaps_by_offset() {
+    let source = patch_fixture();
+    let replacement: Vec<u8> = (0..32u8).map(|n| n ^ 0x5a).collect();
+    let patch = UpdatePatch {
+        loaded: vec![edit(0x1005, &[5, 6], &[0xee, 0xef])],
+        raw: vec![edit(0x340, &[0], &[0x77])],
+        replacements: vec![(0x374, replacement.clone())],
+        load_addresses: vec![(0x274, 0x1000)],
+    };
+    let (patched, report) = patch_update(&source, &patch).unwrap();
+    assert!(
+        update_sums(&patched)
+            .unwrap()
+            .iter()
+            .all(UpdateSum::matches)
+    );
+    let streams = scan(&patched);
+    let mut first: Vec<u8> = (0..64u8).collect();
+    first[5..7].copy_from_slice(&[0xee, 0xef]);
+    assert_eq!(streams[0].decoded, first);
+    assert_eq!(streams[1].decoded, replacement);
+    assert_eq!(invert(&patched)[0x340], 0x77);
+    assert_eq!(
+        report
+            .iter()
+            .map(|s| (s.offset, s.edits))
+            .collect::<Vec<_>>(),
+        [(0x274, 1), (0x374, 32)]
+    );
+    // Nothing to change leaves the file as it was.
+    assert_eq!(
+        patch_update(&source, &UpdatePatch::default()).unwrap().0,
+        source
+    );
+}
+
+#[test]
+fn patch_update_rejects_edits_it_cannot_place_or_verify() {
+    let source = patch_fixture();
+    let placed = |loaded, raw| UpdatePatch {
+        loaded,
+        raw,
+        load_addresses: vec![(0x274, 0x1000)],
+        ..UpdatePatch::default()
+    };
+    let error = |patch: UpdatePatch| patch_update(&source, &patch).unwrap_err();
+    assert_eq!(
+        error(placed(vec![edit(0x1005, &[9], &[1])], vec![])),
+        PatchError::OldBytes { at: 0x1005 }
+    );
+    assert_eq!(
+        error(placed(vec![edit(0x9000, &[0], &[1])], vec![])),
+        PatchError::Unplaced { at: 0x9000 }
+    );
+    assert_eq!(
+        error(placed(vec![edit(0x1005, &[5], &[1, 2])], vec![])),
+        PatchError::Length {
+            at: 0x1005,
+            old: 1,
+            new: 2
+        }
+    );
+    assert!(matches!(
+        error(placed(vec![], vec![edit(0x280, &[0], &[1])])),
+        PatchError::InsideStream {
+            at: 0x280,
+            stream: 0x274
+        }
+    ));
+    assert_eq!(
+        error(UpdatePatch {
+            load_addresses: vec![(0x80, 0x1000)],
+            ..UpdatePatch::default()
+        }),
+        PatchError::NoStream { offset: 0x80 }
+    );
+    assert!(matches!(
+        error(UpdatePatch {
+            replacements: vec![(0x374, vec![0; 31])],
+            ..UpdatePatch::default()
+        }),
+        PatchError::ReplacementSize { .. }
+    ));
+}
